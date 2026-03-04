@@ -6,6 +6,28 @@ import {
   BallEvent,
 } from '../dataProviderService';
 
+const now = () => Date.now();
+
+function matchIsExpired(startDate: string, endDate: string): boolean {
+  const start = Number(startDate) || 0;
+  const end   = Number(endDate)   || 0;
+  const t     = now();
+
+  // If endDate exists and has passed → expired
+  if (end > 0 && t > end) {
+    console.log(`[EXPIRED] endDate passed: end=${new Date(end).toISOString()}, now=${new Date(t).toISOString()}`);
+    return true;
+  }
+
+  // If no endDate but T20 started over 4h ago → expired
+  if (end === 0 && start > 0 && t > start + 4 * 3600000) {
+    console.log(`[EXPIRED] No endDate, started 4h+ ago: start=${new Date(start).toISOString()}`);
+    return true;
+  }
+
+  return false;
+}
+
 const BASE_URL = 'https://cricbuzz-cricket.p.rapidapi.com';
 
 function buildClient(): AxiosInstance {
@@ -119,26 +141,25 @@ export class CricbuzzProvider {
   async getLiveMatches(): Promise<NormalizedMatch[]> {
     const results: NormalizedMatch[] = [];
     const seen = new Set<string>();
+    const now = Date.now();
 
     try {
-      // Hit all 3 endpoints in parallel — recent catches things live/upcoming miss
-      const [liveRes, upcomingRes, recentRes] = await Promise.allSettled([
+      const [liveRes, upcomingRes] = await Promise.allSettled([
         client.get('/matches/v1/live'),
         client.get('/matches/v1/upcoming'),
-        client.get('/matches/v1/recent'),
       ]);
 
-      const allResponses = [liveRes, upcomingRes, recentRes]
-        .filter(r => r.status === 'fulfilled')
-        .map(r => (r as PromiseFulfilledResult<{data:{typeMatches?:unknown[]}}>).value.data);
+      const allData: Array<{ typeMatches?: unknown[] }> = [];
+      if (liveRes.status     === 'fulfilled') allData.push(liveRes.value.data);
+      if (upcomingRes.status === 'fulfilled') allData.push(upcomingRes.value.data);
 
-      for (const responseData of allResponses) {
-        const typeMatches = responseData.typeMatches || [];
-
-        for (const typeMatch of typeMatches as Array<{ matchType?: string; seriesMatches?: unknown[] }>) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for (const data of allData) {
+        for (const typeMatch of (data.typeMatches || []) as Array<{
+          matchType?: string;
+          seriesMatches?: unknown[];
+        }>) {
           for (const seriesItem of typeMatch.seriesMatches || []) {
-            // skip promotional/ad objects which have `ad` or lack the wrapper
+            // Skip ad objects
             const item = seriesItem as { seriesAdWrapper?: unknown; ad?: unknown };
             if (item.ad || !item.seriesAdWrapper) continue;
 
@@ -147,30 +168,29 @@ export class CricbuzzProvider {
               seriesName?: string;
               matches?: Array<{
                 matchInfo?: {
-                  matchId?: number;
-                  matchDesc?: string;
+                  matchId?:     number;
+                  seriesName?:  string;
                   matchFormat?: string;
-                  startDate?: string;
-                  venue?: {
-                    groundName?: string;
-                    city?: string;
-                    country?: string;
+                  startDate?:   string;
+                  endDate?:     string;
+                  state?:       string;
+                  stateTitle?:  string;
+                  status?:      string;
+                  venueInfo?: {
+                    ground?: string;
+                    city?:   string;
                   };
-                  state?: string;
-                  stateTitle?: string; // sometimes returned by API and used for display
-                  status?: string;
-                  seriesName?: string;
                   team1?: {
-                    teamId?: number;
+                    teamId?:   number;
                     teamName?: string;
                     teamSName?: string;
-                    imageId?: number;
+                    imageId?:  number;
                   };
                   team2?: {
-                    teamId?: number;
-                    teamName?: string;
+                    teamId?:   number;
+                    teamName?:  string;
                     teamSName?: string;
-                    imageId?: number;
+                    imageId?:   number;
                   };
                 };
                 matchScore?: {
@@ -185,9 +205,6 @@ export class CricbuzzProvider {
                 };
               }>;
             };
-            if (!wrapper) continue;
-
-            const seriesId = String(wrapper.seriesId || '');
 
             for (const match of wrapper.matches || []) {
               const info = match.matchInfo;
@@ -195,96 +212,104 @@ export class CricbuzzProvider {
 
               const matchId = String(info.matchId || '');
               if (!matchId || seen.has(matchId)) continue;
-              seen.add(matchId);
 
-              this.matchSeries.set(matchId, seriesId);
+              // skip matches that are clearly expired according to new rules
+              if (matchIsExpired(info.startDate || '', info.endDate || '')) {
+                console.log(`[SKIP] ${info.team1?.teamSName} vs ${info.team2?.teamSName} - expired`);
+                continue;
+              }
+
+              const startTime = Number(info.startDate) || 0;
+              const endTime   = Number(info.endDate)   || 0;
+
+              // ── Hard time filters ──────────────────────────────────────────
+              // 1. Match end time has passed → skip
+              if (endTime > 0 && now > endTime) continue;
+
+              // 2. No endDate but started over 8 hours ago → skip
+              if (endTime === 0 && startTime > 0 && now > startTime + 8 * 3600000) continue;
+
+              // 3. Only show upcoming matches within 7 days
+              if (startTime > now + 7 * 24 * 3600000) continue;
+              // ──────────────────────────────────────────────────────────────
+
+              seen.add(matchId);
 
               const team1 = info.team1;
               const team2 = info.team2;
               if (!team1 || !team2) continue;
 
-              // Build score data — include both innings if they exist
+              // Determine status from state fields
+              const rawState = (info.stateTitle || info.state || '').toLowerCase();
+              let status: NormalizedMatch['status'] = 'UPCOMING';
+
+              if (
+                rawState.includes('progress') ||
+                rawState.includes('toss')     ||
+                rawState.includes('break')    ||
+                rawState.includes('timeout')  ||
+                rawState.includes('opt to')   ||
+                rawState.includes('need')     ||
+                rawState.includes('day')      ||
+                rawState.includes('stumps')   ||
+                rawState === 'live'
+              ) {
+                status = 'LIVE';
+              }
+
+              // Double-check: if start time hasn't arrived yet, it's upcoming
+              if (startTime > now) status = 'UPCOMING';
+
+              // Build scores
               const scoreData: Array<{team:string;r:number;w:number;o:number}> = [];
 
-              const addInning = (teamShort: string, inning?: {runs?:number;wickets?:number;overs?:number}) => {
-                if (inning && inning.runs !== undefined) {
+              const pushScore = (
+                short: string,
+                inn?: { runs?: number; wickets?: number; overs?: number }
+              ) => {
+                if (inn?.runs !== undefined) {
                   scoreData.push({
-                    team: teamShort,
-                    r: inning.runs    ?? 0,
-                    w: inning.wickets ?? 0,
-                    o: inning.overs   ?? 0,
+                    team: short,
+                    r: inn.runs    ?? 0,
+                    w: inn.wickets ?? 0,
+                    o: inn.overs   ?? 0,
                   });
                 }
               };
 
-              addInning(team1.teamSName || '', match.matchScore?.team1Score?.inngs1);
-              addInning(team1.teamSName || '', match.matchScore?.team1Score?.inngs2);
-              addInning(team2.teamSName || '', match.matchScore?.team2Score?.inngs1);
-              addInning(team2.teamSName || '', match.matchScore?.team2Score?.inngs2);
+              const t1 = team1.teamSName || '';
+              const t2 = team2.teamSName || '';
 
-              // Use stateTitle as primary, state as fallback
-              const startTime = Number(info.startDate) || 0;
-              // endDate is not part of the standard matchInfo type, so cast to any
-              const endTime   = Number((info as any).endDate)   || 0;
-              const now       = Date.now();
-
-              // Determine status first from Cricbuzz state strings
-              const status = normalizeStatus(
-                info.stateTitle || info.state || '',
-                info.status     || ''
-              );
-
-              // Skip if explicitly completed by Cricbuzz
-              if (status === 'COMPLETED' || status === 'ABANDONED') continue;
-
-              // Skip if endDate has passed (match definitely over)
-              if (endTime > 0 && now > endTime + (30 * 60 * 1000)) continue; // 30 min grace
-
-              // Skip upcoming matches that started more than 8 hours ago
-              // (means they completed but Cricbuzz didn't update state properly)
-              if (
-                status === 'UPCOMING' &&
-                startTime > 0 &&
-                now > startTime + (8 * 60 * 60 * 1000)
-              ) continue;
-
-              // log raw values for debugging
-              console.log(JSON.stringify({
-                match: `${team1.teamSName} vs ${team2.teamSName}`,
-                state: info.state,
-                stateTitle: info.stateTitle,
-                status: info.status,
-                startDate: new Date(Number(info.startDate)).toISOString(),
-                endDate: (info as any).endDate ? new Date(Number((info as any).endDate)).toISOString() : 'none',
-                now: new Date().toISOString(),
-                endPassed: endTime > 0 ? now > endTime : 'no endDate',
-              }));
+              pushScore(t1, match.matchScore?.team1Score?.inngs1);
+              pushScore(t1, match.matchScore?.team1Score?.inngs2);
+              pushScore(t2, match.matchScore?.team2Score?.inngs1);
+              pushScore(t2, match.matchScore?.team2Score?.inngs2);
 
               results.push({
-                externalId:  matchId,
-                title:       `${team1.teamSName} vs ${team2.teamSName}`,
-                seriesName:  info.seriesName || wrapper.seriesName || '',
+                externalId: matchId,
+                title:      `${team1.teamName} vs ${team2.teamName}`,
+                seriesName: info.seriesName || wrapper.seriesName || '',
                 homeTeam: {
                   externalId: String(team1.teamId),
-                  name:       team1.teamName  || team1.teamSName || 'Team 1',
-                  shortName:  team1.teamSName || 'T1',
+                  name:       team1.teamName  || t1,
+                  shortName:  t1,
                   logo: team1.imageId
                     ? `https://cricbuzz-cricket.p.rapidapi.com/img/v1/i1/c${team1.imageId}/i.jpg`
                     : undefined,
                 },
                 awayTeam: {
                   externalId: String(team2.teamId),
-                  name:       team2.teamName  || team2.teamSName || 'Team 2',
-                  shortName:  team2.teamSName || 'T2',
+                  name:       team2.teamName  || t2,
+                  shortName:  t2,
                   logo: team2.imageId
                     ? `https://cricbuzz-cricket.p.rapidapi.com/img/v1/i1/c${team2.imageId}/i.jpg`
                     : undefined,
                 },
                 format:      normalizeFormat(info.matchFormat || ''),
                 status,
-                venue:       [info.venue?.groundName, info.venue?.city, info.venue?.country]
+                venue:       [info.venueInfo?.ground, info.venueInfo?.city]
                                .filter(Boolean).join(', '),
-                scheduledAt: new Date(Number(info.startDate) || Date.now()),
+                scheduledAt: new Date(startTime || now),
                 scoreData,
               });
             }
@@ -292,16 +317,17 @@ export class CricbuzzProvider {
         }
       }
     } catch (err) {
-      logger.error('[Cricbuzz] getLiveMatches error', err);
+      logger.error('[Cricbuzz] getLiveMatches error:', err);
     }
 
-    // Sort: LIVE first, then UPCOMING, then COMPLETED
+    // Sort: LIVE first, then UPCOMING by start time
     results.sort((a, b) => {
-      const order = { LIVE: 0, UPCOMING: 1, COMPLETED: 2, ABANDONED: 3 };
-      return order[a.status] - order[b.status];
+      if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
+      if (a.status !== 'LIVE' && b.status === 'LIVE') return  1;
+      return new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime();
     });
 
-    logger.info(`[Cricbuzz] Fetched ${results.length} matches (${results.filter(m=>m.status==='LIVE').length} live)`);
+    logger.info(`[Cricbuzz] ✅ ${results.length} matches (${results.filter(m => m.status === 'LIVE').length} live, ${results.filter(m => m.status === 'UPCOMING').length} upcoming)`);
     return results;
   }
 

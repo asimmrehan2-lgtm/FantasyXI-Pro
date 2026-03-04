@@ -62,39 +62,17 @@ export interface BallEvent {
 export const DataProviderService = {
 
   async getLiveMatches(): Promise<NormalizedMatch[]> {
-    // cache key is provider‑agnostic now since we may fall back
-    const key = 'matches:live';
-    // tests run without a real redis instance, so bypass cache when testing
-    if (process.env.NODE_ENV !== 'test') {
-      const cached = await getCache<NormalizedMatch[]>(key);
-      if (cached) return cached;
-    }
+    // TEMPORARILY DISABLED - bypass cache completely
+    // const key = 'cricbuzz:matches:live';
+    // const cached = await getCache<NormalizedMatch[]>(key);
+    // if (cached) return cached;
 
-    try {
-      const matches = await provider.getLiveMatches();
-      // if our primary provider returned nothing, try ESPN as a backup
-      if (matches.length === 0 && provider !== espnProvider) {
-        logger.warn('[DataProvider] primary provider returned 0 matches, trying ESPN fallback');
-        const fallback = await espnProvider.getLiveMatches();
-        if (process.env.NODE_ENV !== 'test') {
-          await setCache(key, fallback, 20);
-        }
-        return fallback;
-      }
+    const matches = await cricbuzzProvider.getLiveMatches();
 
-      if (process.env.NODE_ENV !== 'test') {
-        await setCache(key, matches, 20);
-      }
-      return matches;
-    } catch (err) {
-      logger.warn('[DataProvider] primary provider failed, falling back to ESPN', err);
-      if (provider !== espnProvider) {
-        const matches = await espnProvider.getLiveMatches();
-        await setCache(key, matches, 20);
-        return matches;
-      }
-      throw err; // already ESPN, let caller handle
-    }
+    // TEMPORARILY DISABLED
+    // await setCache(key, matches, 10);
+    
+    return matches;
   },
 
   async getMatchSquad(matchExternalId: string): Promise<NormalizedPlayer[]> {

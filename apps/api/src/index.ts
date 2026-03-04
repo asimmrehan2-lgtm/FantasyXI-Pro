@@ -42,16 +42,18 @@ app.use(errorHandler);
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 async function boot() {
-  const providerName = process.env.DATA_PROVIDER === 'espn' ? 'ESPN' : 'Cricbuzz';
-  logger.info(`🛠 Using data provider: ${providerName}`);
   await connectDB();
   
-  // Clear stale match cache on startup
+  // Clear stale match cache on every restart
+  const { redis } = await import('./config/redis');
   const keys = await redis.keys('cricbuzz:*');
   if (keys.length > 0) {
     await redis.del(...keys);
     logger.info(`🧹 Cleared ${keys.length} stale cache keys`);
   }
+
+  const providerName = process.env.DATA_PROVIDER === 'espn' ? 'ESPN' : 'Cricbuzz';
+  logger.info(`🛠 Using data provider: ${providerName}`);
 
   initSocket(httpServer);
   startMatchPoller();
